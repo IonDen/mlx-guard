@@ -20,6 +20,11 @@ const FIXTURE: &str = env!("CARGO_BIN_EXE_mlx-guard-fixture");
 /// Members the flood scenario spawns: past the 64-identity evidence cap, so the count cannot be
 /// coming from the retained evidence list.
 const FLOOD_MEMBERS: u64 = 70;
+/// Name of the supervisor's own journal, which sits beside its `report.json`.
+const SUPERVISOR_JOURNAL: &str = ".report.json.journal";
+/// What a missing hold record means, for the tests whose daemonizing intermediate must let go.
+const HOLD_NOT_RELEASED: &str = "the intermediate's hold never ended normally: it did not see two \
+    new journaled samples after the escape and then exit 0";
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
 
@@ -128,11 +133,44 @@ fn run_escape_scenario(
     wall_time: &str,
     command: &[&str],
 ) -> (MutexGuard<'static, ()>, RuntimeResult, ReportV1, Vec<i32>) {
+    let run = run_sampled_escape_scenario(wall_time, "10ms", SUPERVISOR_JOURNAL, command);
+    (run.runtime_lock, run.result, run.report, run.escapees)
+}
+
+/// What one supervised escape scenario left behind.
+struct EscapeRun {
+    runtime_lock: MutexGuard<'static, ()>,
+    result: RuntimeResult,
+    report: ReportV1,
+    /// Every escapee PID the fixture published.
+    escapees: Vec<i32>,
+    /// Whether the fixture recorded that a daemonizing intermediate's hold ended normally.
+    hold_recorded: bool,
+}
+
+/// Supervise one escaping fixture command at the given sampling interval.
+///
+/// The fixture is also told which journal releases its hold, so a fixture that must outlast a
+/// sample can wait for the supervisor's own record of one instead of guessing with a timer.
+/// `release_journal` is a file name in the scenario's directory: `SUPERVISOR_JOURNAL`, or a name
+/// nothing ever creates for a hold that must never be released.
+fn run_sampled_escape_scenario(
+    wall_time: &str,
+    sample_interval: &str,
+    release_journal: &str,
+    command: &[&str],
+) -> EscapeRun {
     let runtime_lock = RUNTIME_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let directory = TestDirectory::new();
     let report_path = directory.0.join("report.json");
     let pid_path = directory.0.join("escapees.pid");
     let pid_file_assignment = format!("MLX_GUARD_FIXTURE_PID_FILE={}", pid_path.display());
+    let journal_assignment = format!(
+        "MLX_GUARD_FIXTURE_RELEASE_JOURNAL={}",
+        directory.0.join(release_journal).display()
+    );
+    let hold_record = directory.0.join("hold.released");
+    let hold_record_assignment = format!("MLX_GUARD_FIXTURE_HOLD_RECORD={}", hold_record.display());
     let mut arguments = vec![
         "mlx-guard",
         "run",
@@ -141,11 +179,15 @@ fn run_escape_scenario(
         "--wall-time",
         wall_time,
         "--sample-interval",
-        "10ms",
+        sample_interval,
         "--report",
         report_path.to_str().unwrap(),
         "--env",
         pid_file_assignment.as_str(),
+        "--env",
+        journal_assignment.as_str(),
+        "--env",
+        hold_record_assignment.as_str(),
         "--",
     ];
     arguments.extend_from_slice(command);
@@ -154,8 +196,13 @@ fn run_escape_scenario(
     let result = execute(parsed, &mut Notices::default());
 
     let report = ReportV1::from_json(&fs::read_to_string(&report_path).unwrap()).unwrap();
-    let escapees = published_pids(&pid_path);
-    (runtime_lock, result, report, escapees)
+    EscapeRun {
+        runtime_lock,
+        result,
+        report,
+        escapees: published_pids(&pid_path),
+        hold_recorded: hold_record.try_exists().unwrap(),
+    }
 }
 
 #[test]
@@ -205,15 +252,30 @@ fn a_daemonized_grandchild_is_a_counted_escape() {
     // Catches losing a daemonized descendant once its intermediate exits, and catches counting
     // that exited intermediate as a second escape.
     //
+    // The fixture's intermediate stays alive until the supervisor's journal holds a sample taken
+    // after the grandchild left the owned group, so the escape is seen however slowly the loop
+    // samples; the test below proves that at a one-second interval.
+    //
     // The wall is what ends this run, not what it measures: daemonizing costs three sequential
-    // process launches plus the fixture's 200 ms observation hold, about 230 ms on an idle
-    // machine. Both cushions stay above a second for a starved runner: the run outlasts the
-    // daemonizing by ~1.8 s, and the fixture's own watchdog outlasts the run by 2 s.
-    let (_runtime_lock, result, report, escapees) =
-        run_escape_scenario("2s", &[FIXTURE, "daemonize", "1", "4000"]);
+    // process launches plus two sampling intervals, about 50 ms on an idle machine. Both cushions
+    // stay above a second for a starved runner: the run outlasts the daemonizing by over 1.9 s,
+    // and the fixture's own watchdog outlasts the run by 2 s.
+    let EscapeRun {
+        runtime_lock: _runtime_lock,
+        result,
+        report,
+        escapees,
+        hold_recorded,
+    } = run_sampled_escape_scenario(
+        "2s",
+        "10ms",
+        SUPERVISOR_JOURNAL,
+        &[FIXTURE, "daemonize", "1", "4000"],
+    );
     let _cleanup = EscapeeCleanup(escapees.clone());
 
     assert_eq!(escapees.len(), 1, "the fixture published {escapees:?}");
+    assert!(hold_recorded, "{HOLD_NOT_RELEASED}");
     assert_eq!(result.outcome, SupervisorOutcome::PolicyIntervention);
     assert_eq!(
         report.escape.detected,
@@ -224,6 +286,104 @@ fn a_daemonized_grandchild_is_a_counted_escape() {
     assert!(
         process_exists(escapees[0]),
         "the daemon must still be running after the owned group is gone"
+    );
+}
+
+#[test]
+fn a_daemonized_grandchild_is_counted_however_slowly_the_supervisor_samples() {
+    // Catches a daemonizing fixture whose intermediate exits on a timer before any sample has
+    // seen the grandchild through it: at a one-second interval no sample can land inside a short
+    // fixed hold, so the escape would go uncounted for reasons that have nothing to do with the
+    // tracker. The same tracker bug as above also turns this red.
+    //
+    // The intermediate is released by the supervisor's second journaled sample after the
+    // announcement, about two intervals; the wall gives that about two more seconds, so a launch
+    // that slips the release by one sample still ends before the wall, and the fixture's own
+    // watchdog outlasts the run by 2 s.
+    //
+    // "Two more samples" holds because the supervisor's run loop samples and journals on one
+    // thread: `sample_once` in the CLI's runtime takes a sample, then records it, before the next
+    // sample starts. The first record after the baseline read may come from a snapshot already in
+    // flight at that read, but the second one's snapshot began only after the first was recorded,
+    // so after the read. A supervisor that overlapped snapshots, or started the next one before
+    // recording the last, would break that count.
+    let EscapeRun {
+        runtime_lock: _runtime_lock,
+        result,
+        report,
+        escapees,
+        hold_recorded,
+    } = run_sampled_escape_scenario(
+        "4s",
+        "1s",
+        SUPERVISOR_JOURNAL,
+        &[FIXTURE, "daemonize", "1", "6000"],
+    );
+    let _cleanup = EscapeeCleanup(escapees.clone());
+
+    // This checks the interval the run was configured with, not the cadence it achieved.
+    assert_eq!(report.configuration.sample_interval_ms, 1000, "{report:#?}");
+    assert_eq!(escapees.len(), 1, "the fixture published {escapees:?}");
+    assert!(hold_recorded, "{HOLD_NOT_RELEASED}");
+    assert_eq!(result.outcome, SupervisorOutcome::PolicyIntervention);
+    assert_eq!(
+        report.escape.detected,
+        Observed::Available { value: true },
+        "{report:#?}"
+    );
+    assert_eq!(report.escape.escaped_count, Some(1), "{report:#?}");
+    assert!(
+        process_exists(escapees[0]),
+        "the daemon must still be running after the owned group is gone"
+    );
+}
+
+#[test]
+fn a_daemon_whose_hold_is_never_released_is_still_published_for_cleanup() {
+    // Catches publishing the daemon's PID only after the hold: this hold waits on a journal that
+    // never exists, so it sees no sample and lasts until the wall's TERM, and a PID written after
+    // it would never reach the test that has to end the daemon. Also catches a hold record
+    // written before the hold has ended.
+    //
+    // The fixture's own watchdog outlasts the run by 7 s, longer than the 5 s the cleanup waits,
+    // so only the cleanup's own signal can end the daemon in time.
+    let EscapeRun {
+        runtime_lock: _runtime_lock,
+        result,
+        report,
+        escapees,
+        hold_recorded,
+    } = run_sampled_escape_scenario(
+        "2s",
+        "10ms",
+        "never-created.journal",
+        &[FIXTURE, "daemonize", "1", "9000"],
+    );
+    let cleanup = EscapeeCleanup(escapees.clone());
+
+    assert_eq!(escapees.len(), 1, "the fixture published {escapees:?}");
+    assert!(
+        !hold_recorded,
+        "a hold that saw no sample was recorded as released"
+    );
+    assert_eq!(result.outcome, SupervisorOutcome::PolicyIntervention);
+    assert!(
+        report.signals.iter().any(|signal| {
+            signal.signal == 15
+                && signal.target == SignalTarget::OwnedProcessGroup
+                && signal.reason == Some(SignalReason::WallTime)
+                && signal.result == SignalResult::Delivered
+        }),
+        "{report:#?}"
+    );
+    assert!(
+        process_exists(escapees[0]),
+        "the daemon must still be running after the owned group is gone"
+    );
+    drop(cleanup);
+    assert!(
+        !process_exists(escapees[0]),
+        "the cleanup must have ended the daemon"
     );
 }
 
