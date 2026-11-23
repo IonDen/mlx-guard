@@ -135,12 +135,20 @@ fn watchdog_terminates_a_stalled_interactive_fixture() {
 
 #[test]
 fn cpu_stall_worker_remains_bounded() {
-    // Catches an unbounded busy loop or a mode that never performs work.
+    // Catches an unbounded busy loop, a mode that never performs work, and a loop that stops
+    // before its deadline: the 25 ms wall leaves the loop 20 ms of work, which starts after
+    // `launched`, so the fixture cannot finish sooner.
+    let launched = Instant::now();
     let output = Command::new(FIXTURE)
         .args(["cpu-stall", "1", "25"])
         .output()
         .expect("fixture must run");
+    let elapsed = launched.elapsed();
     assert!(output.status.success());
+    assert!(
+        elapsed >= Duration::from_millis(20),
+        "the loop must run until its 20 ms work time is up; the fixture finished in {elapsed:?}"
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.starts_with("READY mode=cpu-stall bytes=1\n"));
     let iterations: u64 = stdout
@@ -150,6 +158,155 @@ fn cpu_stall_worker_remains_bounded() {
         .parse()
         .expect("iteration count must be numeric");
     assert!(iterations > 0);
+}
+
+/// Run `cpu-stall` with one pause knob set and check the fixture both paused and finished.
+///
+/// The `PAUSED` line proves the knob was read and the pause happened; without it a renamed or
+/// lost knob read would leave these tests as copies of `cpu_stall_worker_remains_bounded`.
+/// `spawn-churn` children run the same watchdog path, so
+/// `churn_and_fast_root_exit_are_real_process_behaviors` needs no paused twin. Returns the
+/// fixture's stdout.
+fn assert_paused_cpu_stall_finishes(wall_ms: &str, knob: &str, pause_ms: &str, at: &str) -> String {
+    let output = Command::new(FIXTURE)
+        .args(["cpu-stall", "1", wall_ms])
+        .env(knob, pause_ms)
+        .output()
+        .expect("fixture must run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let paused = format!("PAUSED ms={pause_ms} at={at}");
+    assert!(
+        stdout.lines().any(|line| line == paused),
+        "the fixture never wrote {paused:?}: {:?} stdout={stdout:?} stderr={stderr:?}",
+        output.status
+    );
+    assert!(
+        output.status.success(),
+        "{:?} stdout={stdout:?} stderr={stderr:?}",
+        output.status
+    );
+    assert!(stdout.starts_with("READY mode=cpu-stall bytes=1\n"));
+    let iterations: u64 = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("DONE iterations="))
+        .expect("CPU fixture must report completed work")
+        .parse()
+        .expect("iteration count must be numeric");
+    assert!(iterations > 0);
+    stdout.into_owned()
+}
+
+#[test]
+fn cpu_stall_worker_finishes_when_descheduled_before_done() {
+    // Catches a watchdog that exits 124 at the wall while a finished loop's main thread is not
+    // running: the main thread is held off the CPU after its loop for 30 ms, longer than the
+    // 5 ms the loop leaves before the 1000 ms wall, so the pause always spans the wall and no
+    // scheduling luck lets the DONE write beat the watchdog by itself. The wall leaves the loop
+    // 995 ms to count at least once, which a loaded runner's late start cannot use up; a 25 ms
+    // wall left 20 ms, and losing that gave `DONE iterations=0`.
+    //
+    // Also catches a loop that stops before its deadline: 995 ms of loop plus the 30 ms pause is
+    // 1025 ms, all of it after `launched`, so a run under 1000 ms never crossed the wall.
+    let launched = Instant::now();
+    assert_paused_cpu_stall_finishes(
+        "1000",
+        "MLX_GUARD_FIXTURE_PAUSE_BEFORE_DONE_MS",
+        "30",
+        "before-done",
+    );
+    let elapsed = launched.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1000),
+        "the loop must run for its 995 ms before the 30 ms pause; the fixture finished in \
+         {elapsed:?}"
+    );
+}
+
+/// Run `cpu-stall` on a 100 ms wall with one knob set and check the watchdog ended it.
+///
+/// `announcement` is the line the fixture writes when it acts on the knob; without it a renamed or
+/// lost knob read would go unnoticed.
+fn assert_watchdog_ends_cpu_stall(knob: &str, value: &str, announcement: &str) {
+    let output = Command::new(FIXTURE)
+        .args(["cpu-stall", "1", "100"])
+        .env(knob, value)
+        .output()
+        .expect("fixture must run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let seen = format!("{:?} stdout={stdout:?} stderr={stderr:?}", output.status);
+    assert!(
+        stdout.lines().any(|line| line == announcement),
+        "the fixture never wrote {announcement:?}: {seen}"
+    );
+    assert_eq!(output.status.code(), Some(124), "{seen}");
+    assert!(!stdout.contains("DONE"), "{seen}");
+}
+
+#[test]
+fn cpu_stall_worker_that_never_reaches_done_is_ended_after_its_grace() {
+    // Catches a finish grace that does not end: the loop has stopped counting and the main thread
+    // stays off the CPU for 10 s, far past the 100 ms wall and the one-second grace. A watchdog
+    // that keeps waiting lets the fixture write DONE and exit 0.
+    assert_watchdog_ends_cpu_stall(
+        "MLX_GUARD_FIXTURE_PAUSE_BEFORE_DONE_MS",
+        "10000",
+        "PAUSED ms=10000 at=before-done",
+    );
+}
+
+#[test]
+fn cpu_stall_worker_still_counting_past_its_wall_is_ended_without_the_grace() {
+    // Catches a watchdog that cannot tell a loop still counting past the wall from a finished one:
+    // the loop's deadline is moved 900 ms past the 100 ms wall, so a watchdog that misses the
+    // counting waits long enough for DONE and exit 0. The 900 must stay below the one-second
+    // grace: past it, that watchdog would exit 124 when the grace ends and this test would pass.
+    // It is close to the grace because a stall as long as this value at the wall lets a correct
+    // fixture write DONE and fails it falsely. On a loaded machine the 100 ms left may not be
+    // enough for DONE and the bug can be missed; that is the side to err on.
+    assert_watchdog_ends_cpu_stall(
+        "MLX_GUARD_FIXTURE_LOOP_PAST_WALL_MS",
+        "900",
+        "LATE-DEADLINE ms=900 at=past-wall",
+    );
+}
+
+#[test]
+fn cpu_stall_worker_finishes_when_descheduled_before_its_loop() {
+    // Catches a loop deadline taken later than the watchdog's start: the main thread is held off
+    // the CPU for 50 ms after READY and before the loop, far more than the 5 ms the loop leaves
+    // before the 1000 ms wall. A deadline read after the pause keeps the loop counting past the
+    // wall and the watchdog exits 124 with no DONE; one shared start leaves the loop 945 ms of
+    // work and DONE before the wall. The wall is that long so a loaded runner that overshoots
+    // the pause or the READY write still leaves the loop work to do: a 100 ms wall left 45 ms,
+    // and losing that gave `DONE iterations=0`.
+    assert_paused_cpu_stall_finishes(
+        "1000",
+        "MLX_GUARD_FIXTURE_PAUSE_BEFORE_LOOP_MS",
+        "50",
+        "before-loop",
+    );
+}
+
+#[test]
+fn cpu_stall_worker_counts_once_when_its_loop_starts_after_its_work_time() {
+    // Catches a loop that checks its deadline before its first iteration: on the 25 ms wall of
+    // `cpu_stall_worker_remains_bounded` the loop's deadline is 20 ms after the fixture's start,
+    // and a main thread held off the CPU after READY for the whole 25 ms (as a slow READY write
+    // on a loaded runner does) reaches the loop after that deadline. A check-first loop then
+    // never counts and writes `DONE iterations=0`; a loop that counts before it checks writes 1.
+    // It also catches that one iteration being counted twice, which writes 2.
+    let stdout = assert_paused_cpu_stall_finishes(
+        "25",
+        "MLX_GUARD_FIXTURE_PAUSE_BEFORE_LOOP_MS",
+        "25",
+        "before-loop",
+    );
+    assert!(
+        stdout.lines().any(|line| line == "DONE iterations=1"),
+        "a loop reached only after its deadline must count exactly once: {stdout:?}"
+    );
 }
 
 #[test]
