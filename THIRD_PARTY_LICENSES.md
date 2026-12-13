@@ -6,8 +6,8 @@ relationships are also recorded in the bundled CycloneDX SBOM.
 The following crates are used under Apache-2.0; the full text is distributed in `LICENSE`:
 `anstyle 1.0.14`, `clap 4.6.6`, `clap_builder 4.6.6`, `clap_derive 4.6.4`,
 `clap_lex 1.1.0`, `heck 0.5.0`, `itoa 1.0.18`, `libc 0.2.189`, `proc-macro2 1.0.107`,
-`quote 1.0.47`, `serde 1.0.229`, `serde_core 1.0.229`, `serde_derive 1.0.229`,
-`serde_json 1.0.151`, `syn 3.0.3`, and `unicode-ident 1.0.24`.
+`quote 1.0.47`, `serde 1.0.230`, `serde_core 1.0.230`, `serde_derive 1.0.230`,
+`serde_json 1.0.157`, `syn 3.0.3`, and `unicode-ident 1.0.24`.
 
 ## memchr 2.8.3 — MIT
 
