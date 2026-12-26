@@ -5,6 +5,13 @@ unified memory, and the external supervisor built for the outer ring*
 
 > 📄 [Read on the website](https://ineshin.space/papers/why-the-memory-limit-must-live-outside-the-process/) — same paper, formatted for reading.
 
+## Update, 2026-12-26: a better reading, not a fix
+
+Section 1 had called the suggestion that closed MLX #3896 a fix. The closing reply advises reading
+`get_active_memory() + get_cache_memory()` and mentions no change to MLX, so this memo now calls
+that sum a better reading. The 2026-11-15 note below now counts four figures that needed more than
+a label, not three; no figure and no conclusion changes.
+
 ## Update, 2026-11-15: where the incident figures come from
 
 The 2026-11-13 note below gave only the debug-build readings of the sampler. Its sampler passage
@@ -13,7 +20,7 @@ percentage covers. That is the only change to that note.
 
 Section 1 stated the two public incidents in this memo's own voice. It now says which figures the
 reporters gave and which come from replies in the same thread, and it links each reply it uses.
-Three figures needed more than a label. The 2.4× ratio comes from a contributor's reply in
+Four figures needed more than a label. The 2.4× ratio comes from a contributor's reply in
 MLX #3896; the reporter called the gap roughly 2x. The 83.23 GB in mlx-lm #883 is the process's
 resident memory as the report gives it, and this memo had called it a footprint; the report's
 wired figure is machine-wide and, by its own page arithmetic, in GiB. The gap of "more than
@@ -115,10 +122,11 @@ for measuring a single model, where the cache hit rate would be close to 100%, a
 long-running and parallel model serving it will not report the actual footprint accurately; the
 same reply suggested checking `get_active_memory() + get_cache_memory()` instead
 ([closing reply](https://github.com/ml-explore/mlx/issues/3896#issuecomment-5225324875)).
-The fix is real, and it is a fix to the *reading*: a corrected counter still describes one
-process's allocator, and it still runs inside the process it is meant to police. The operational
-lesson survives it: any decision keyed to the counter this workload was actually reading would
-have been made at about 46 GB, while the operating system was charging the process 110 GB.
+The sum of active and cached memory is a better reading, but it is still only a reading: it
+describes one process's allocator, and it is taken inside the process it is meant to police. The
+operational lesson stands either way: any decision keyed to the counter this workload was actually
+reading would have been made at about 46 GB, while the operating system was charging the process
+110 GB.
 
 In [mlx-lm issue #883](https://github.com/ml-explore/mlx-lm/issues/883), the reporter ran
 `mlx_lm.server` with a 30B mixture-of-experts model on a 96 GB M3 Ultra through a long agentic
@@ -480,4 +488,4 @@ workloads).
 
 ---
 
-*Prepared 2026-08-14. Last updated 2026-11-15. Denis Ineshin.*
+*Prepared 2026-08-14. Last updated 2026-12-26. Denis Ineshin.*
